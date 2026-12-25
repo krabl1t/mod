@@ -10,10 +10,11 @@ public class Session {
     private final int[] gained = new int[4];
     private final Map<Integer, Stored> removed = new LinkedHashMap<>();
     private record Stored(Item item, int slot) {}
-    private record Pending(int from, int to, Item item, int armor, boolean restoring) {}
-    private Pending pending;
+    private record Pending(int from, int to, Item item, int armor, boolean restoring, int due) {}
+    private int clock;
+    private final List<Pending> pending = new ArrayList<>();
     private boolean active, restoring, thrown, halted, warnedFull;
-    private int wait, idle, away, lastBottles, restoreFails;
+    private int focus = -1, idle, away, lastBottles, restoreFails;
 
     public Session(Port port, Settings cfg) { this.port = port; this.cfg = cfg; }
 
@@ -22,7 +23,7 @@ public class Session {
 
     /** Forget everything (death, disconnect). Items stay in the inventory. */
     public void reset() {
-        removed.clear(); pending = null; active = restoring = halted = false;
+        removed.clear(); pending.clear(); active = restoring = halted = false;
         Arrays.fill(last, null); Arrays.fill(recent, 0);
     }
 
@@ -31,30 +32,32 @@ public class Session {
         int bottles = port.bottles();
         boolean holding = port.holdingBottle();
         if (!holding && !isActive()) halted = false; // reselecting bottles retries
-        if (pending != null && !confirm()) return;
+        clock++;
+        confirm();
         if (!active && !restoring && cfg.enabled && cfg.autoActivate && holding && !halted) start(bottles);
         if (active) {
             if (bottles < lastBottles) { thrown = true; idle = 0; } else idle++;
             away = holding ? 0 : away + 1;
             boolean done = !cfg.enabled || away > 10 || (bottles == 0 && idle > 60)
-                    || (thrown && idle > 100) || !anyDamaged();
+                    || (idle > 100) || !anyDamaged();
+            if (!thrown && idle > 100) halted = true; // held without throwing: wait for reselect
             if (done) { active = false; restoring = true; restoreFails = 0; }
-            else if (thrown && cfg.manageArmor && !halted && pending == null && port.canAct()) manage(bottles);
+            else if (cfg.manageArmor && !halted && port.canAct()) manage(bottles);
             if (cfg.hud && active) hud(bottles);
         }
         lastBottles = bottles;
-        if (restoring && pending == null) {
+        if (restoring) {
             if (removed.isEmpty()) {
                 restoring = false;
                 if (thrown) note("Smart Mending: session finished, armor in place");
                 thrown = false;
-            } else if (port.canAct()) restore(removed.keySet().iterator().next());
+            } else if (port.canAct()) for (int i : new ArrayList<>(removed.keySet())) restore(i);
         }
     }
 
     private void start(int bottles) {
         active = true; thrown = false; warnedFull = false; idle = away = 0;
-        lastBottles = bottles; Arrays.fill(gained, 0);
+        lastBottles = bottles; focus = -1; Arrays.fill(gained, 0);
     }
 
     private void track() {
@@ -93,39 +96,69 @@ public class Session {
             };
         }
         double[] share = Planner.shares(lost, w, budget);
-        boolean[] want = new boolean[4]; boolean any = false;
+        boolean[] want = new boolean[4];
+        double need = 0, given = 0;
+        for (int i = 0; i < 4; i++) { need += lost[i]; given += share[i]; }
+        boolean covered = given >= need - 1;
+        boolean level = cfg.priority == Settings.Priority.DAMAGE_LOST;
+        if (!covered && level) {
+            int worst = -1;
+            for (int i = 0; i < 4; i++) if (wear(i) > 0 && (worst < 0 || wear(i) > wear(worst))) worst = i;
+            if (worst >= 0 && (focus < 0 || wear(focus) <= 0 || wear(worst) - wear(focus) > 0.015)) focus = worst;
+        } else if (!covered) {
+            boolean keep = focus >= 0 && lost[focus] > 0 && share[focus] - gained[focus] >= Planner.DURABILITY_PER_BOTTLE;
+            if (!keep) {
+                focus = -1; double best = 0;
+                for (int i = 0; i < 4; i++) if (lost[i] > 0 && share[i] - gained[i] > best) { best = share[i] - gained[i]; focus = i; }
+            }
+        }
         for (int i = 0; i < 4; i++) {
             Item p = piece(i);
-            want[i] = p != null && p.repairable() > 0 && share[i] - gained[i] >= 1;
-            any |= want[i];
+            want[i] = p != null && p.repairable() > 0 && (covered || focus < 0 || i == focus);
+            rank[i] = level ? wear(i) : share[i] - gained[i];
         }
-        // never leave XP with nowhere to go
-        if (!any) for (int i = 0; i < 4; i++) { Item p = piece(i); want[i] = p != null && p.repairable() > 0; }
         return want;
     }
 
+    private double wear(int i) {
+        Item p = piece(i);
+        if (p == null || p.max() == 0) return 0;
+        // a removed piece keeps the damage it had when taken off
+        // fewer points left = more urgent; helmet and boots have the smallest maximums
+        return p.repairable() == 0 ? 0 : 1 - (p.max() - p.damage()) / 1000.0;
+    }
+
+    private final double[] rank = new double[4];
+
+    private boolean busy(int armor) { return pending.stream().anyMatch(p -> p.armor() == armor); }
+
     private void manage(int bottles) {
         boolean[] want = wanted(bottles);
-        for (int i : new ArrayList<>(removed.keySet())) if (want[i]) { restore(i); return; }
-        if (removed.size() >= cfg.maxRemoved) return;
-        for (int i = 0; i < 4; i++) {
-            Item p = port.get(5 + i);
-            // full or non-Mending pieces cannot absorb XP, so they stay on
-            if (want[i] || p == null || p.repairable() == 0 || p.binding()) continue;
+        for (int i : new ArrayList<>(removed.keySet())) if (want[i]) restore(i);
+        while (removed.size() < cfg.maxRemoved) {
+            int pick = -1;
+            for (int i = 0; i < 4; i++) {
+                Item p = port.get(5 + i);
+                // full or non-Mending pieces cannot absorb XP, so they stay on
+                if (want[i] || busy(i) || removed.containsKey(i) || p == null || p.repairable() == 0 || p.binding()) continue;
+                if (pick < 0 || rank[i] < rank[pick]) pick = i;
+            }
+            if (pick < 0) return;
             int free = -1;
-            for (int s = 9; s <= 35; s++) if (port.get(s) == null) { free = s; break; }
+            for (int n = 9; n <= 35; n++) if (port.get(n) == null) { free = n; break; }
             if (free < 0) {
                 if (!warnedFull) note("Smart Mending: inventory full, keeping armor on");
                 warnedFull = true; return;
             }
-            removed.put(i, new Stored(p, free));
-            send(new Pending(5 + i, free, p, i, false));
-            return;
+            Item p = port.get(5 + pick);
+            removed.put(pick, new Stored(p, free));
+            send(5 + pick, free, p, pick, false);
         }
     }
 
     private void restore(int i) {
         Stored s = removed.get(i);
+        if (s == null || busy(i)) return;
         if (port.get(5 + i) != null) { // player or server put something there
             removed.remove(i); note("Smart Mending: " + NAMES[i] + " slot already filled, leaving it"); return;
         }
@@ -133,30 +166,32 @@ public class Session {
         if (matches(port.get(s.slot()), s.item())) from = s.slot();
         else for (int n = 9; n <= 44; n++) if (matches(port.get(n), s.item())) { from = n; break; }
         if (from < 0) { removed.remove(i); note("Smart Mending: cannot find " + NAMES[i] + ", check inventory"); return; }
-        send(new Pending(from, 5 + i, s.item(), i, true));
+        send(from, 5 + i, s.item(), i, true);
     }
 
     private static boolean matches(Item a, Item b) {
         return a != null && a.key().equals(b.key()) && a.damage() == b.damage();
     }
 
-    private void send(Pending p) {
-        port.move(p.from(), p.to()); pending = p; wait = cfg.confirmTicks;
-        if (cfg.debug) port.say("move " + p.from() + " -> " + p.to(), false);
+    private void send(int from, int to, Item item, int armor, boolean back) {
+        port.move(from, to);
+        pending.add(new Pending(from, to, item, armor, back, clock + cfg.confirmTicks));
+        if (cfg.debug) port.say("move " + from + " -> " + to, false);
     }
 
     /** The server only corrects mismatches, so wait, then check the result still holds. */
-    private boolean confirm() {
-        if (--wait > 0) return false;
-        Pending p = pending; pending = null;
-        Item dest = port.get(p.to());
-        boolean ok = dest != null && dest.key().equals(p.item().key()) && port.get(p.from()) == null;
-        if (ok) { if (p.restoring()) removed.remove(p.armor()); return true; }
-        halted = true; active = false; restoring = true;
-        if (!p.restoring()) { if (port.get(p.from()) != null) removed.remove(p.armor()); }
-        else if (++restoreFails >= 3) removed.clear();
-        port.say("Smart Mending: move rejected, stopping. Check your armor.", false);
-        return true;
+    private void confirm() {
+        for (Pending p : new ArrayList<>(pending)) {
+            if (clock < p.due()) continue;
+            pending.remove(p);
+            Item dest = port.get(p.to());
+            boolean ok = dest != null && dest.key().equals(p.item().key()) && port.get(p.from()) == null;
+            if (ok) { if (p.restoring()) removed.remove(p.armor()); continue; }
+            halted = true; active = false; restoring = true;
+            if (!p.restoring()) { if (port.get(p.from()) != null) removed.remove(p.armor()); }
+            else if (++restoreFails >= 3) removed.clear();
+            port.say("Smart Mending: move rejected, stopping. Check your armor.", false);
+        }
     }
 
     private void hud(int bottles) {
