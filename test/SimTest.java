@@ -1,0 +1,76 @@
+import dev.smartmending.core.*;
+import java.util.*;
+
+public class SimTest {
+    static class Sim implements Port {
+        final Map<Integer, Item> inv = new HashMap<>(); int bottles; boolean holding = true, reject, open;
+        final Random r;
+        Sim(int bottles, long seed, int... dmg) {
+            this.bottles = bottles; r = new Random(seed);
+            for (int i = 0; i < 4; i++) inv.put(5 + i, new Item("a" + i, dmg[i], 600, true, false));
+        }
+        public Item get(int s) { return inv.get(s); }
+        public int bottles() { return bottles; }
+        public boolean holdingBottle() { return holding; }
+        public boolean canAct() { return !open; }
+        public void move(int f, int t) {
+            check(inv.containsKey(f) && !inv.containsKey(t), "overwrite");
+            if (!reject) inv.put(t, inv.remove(f));
+        }
+        public void say(String m, boolean status) {}
+        /** Vanilla: random damaged worn Mending item per orb, leftover carries on. */
+        void throwBottle() {
+            bottles--; int xp = 3 + r.nextInt(5) + r.nextInt(5);
+            while (xp > 0) {
+                List<Integer> c = new ArrayList<>();
+                for (int s = 5; s <= 8; s++) if (inv.get(s) != null && inv.get(s).repairable() > 0) c.add(s);
+                if (c.isEmpty()) return;
+                int s = c.get(r.nextInt(c.size())); Item p = inv.get(s);
+                int fix = Math.min(2 * xp, p.damage()); damage(s, p.damage() - fix); xp -= Math.max(1, fix / 2);
+            }
+        }
+        void damage(int s, int d) { Item p = inv.get(s); if (p == null) return; inv.put(s, new Item(p.key(), d, p.max(), true, false)); }
+        int total() { return inv.values().stream().mapToInt(Item::damage).sum(); }
+        int pieces() { return (int) inv.values().stream().filter(i -> i.max() > 0).count(); }
+    }
+    static int checks;
+    static void check(boolean b, String m) { checks++; if (!b) throw new AssertionError(m); }
+    static void run(Session s, int n) { for (int i = 0; i < n; i++) s.tick(); }
+    static void throwAll(Sim m, Session s, int n) {
+        for (int i = 0; i < n && m.bottles > 0 && m.holding; i++) { m.throwBottle(); run(s, 15); }
+    }
+    static void finish(Sim m, Session s) {
+        m.holding = false; run(s, 300);
+        for (int i = 0; i < 4; i++) check(m.get(5 + i) != null && m.get(5 + i).key().equals("a" + i), "not restored " + i);
+        check(m.pieces() == 4, "item count");
+    }
+    public static void main(String[] args) {
+        int[][] layouts = {{100,200,150,120},{0,300,0,0},{0,210,120,360},{20,60,35,10},{100,500,100,100}};
+        for (int[] d : layouts) for (int b : new int[]{7,16,64,128}) for (int seed = 0; seed < 50; seed++) {
+            Sim m = new Sim(b, seed, d); Session s = new Session(m, new Settings());
+            run(s, 5); check(m.pieces() == 4 && m.get(5) != null, "removed before throwing");
+            throwAll(m, s, b); finish(m, s);
+        }
+        // full inventory
+        Sim m = new Sim(16, 1, 100,500,100,100); for (int i = 9; i <= 35; i++) m.inv.put(i, new Item("junk", 0, 0, false, false));
+        Session s = new Session(m, new Settings()); m.throwBottle(); run(s, 1); throwAll(m, s, 16);
+        for (int i = 5; i <= 8; i++) check(m.get(i) != null, "removed with full inventory");
+        // rejected operation
+        m = new Sim(16, 2, 10,500,10,10); m.reject = true; s = new Session(m, new Settings()); run(s, 1); throwAll(m, s, 16); finish(m, s);
+        // stops midway, switches slot, extra combat damage, open screen
+        for (int seed = 0; seed < 100; seed++) {
+            m = new Sim(64, seed, 300,500,200,100); s = new Session(m, new Settings()); run(s, 1);
+            throwAll(m, s, 10); m.damage(8, 400); throwAll(m, s, 10);
+            m.open = true; run(s, 50); m.open = false; run(s, 200); finish(m, s);
+        }
+        // does priority actually help the most damaged piece?
+        double on = 0, off = 0;
+        for (int seed = 0; seed < 500; seed++) for (boolean manage : new boolean[]{true, false}) {
+            m = new Sim(16, seed, 40,500,40,40); Settings c = new Settings(); c.manageArmor = manage; c.maxRemoved = 3;
+            s = new Session(m, c); run(s, 1); throwAll(m, s, 16); finish(m, s);
+            double left = m.get(6).damage(); if (manage) on += left; else off += left;
+        }
+        System.out.printf("chest damage left, 16 bottles: swapping %.0f, vanilla %.0f%n", on / 500, off / 500);
+        System.out.println("PASS " + checks + " checks");
+    }
+}

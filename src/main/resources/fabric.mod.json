@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1, "id": "smartmending", "version": "1.0.0", "name": "Smart Mending",
+  "description": "Manages armor while you throw XP bottles.",
+  "environment": "client",
+  "entrypoints": { "client": ["dev.smartmending.SmartMendingClient"] },
+  "depends": { "fabricloader": ">=0.19.3", "minecraft": "1.21.11", "java": ">=21", "fabric-api": "*" }
+}
