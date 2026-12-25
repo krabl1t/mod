@@ -38,9 +38,9 @@ public class Session {
         if (active) {
             if (bottles < lastBottles) { thrown = true; idle = 0; } else idle++;
             away = holding ? 0 : away + 1;
-            boolean done = !cfg.enabled || away > 10 || (bottles == 0 && idle > 60)
-                    || (idle > 100) || !anyDamaged();
-            if (!thrown && idle > 100) halted = true; // held without throwing: wait for reselect
+            boolean stopped = idle > (thrown ? 40 : 100); // 2 s after a throw, 5 s before one
+            boolean done = !cfg.enabled || away > 2 || stopped || !anyDamaged();
+            if (stopped) halted = true; // stay dressed until the bottles are reselected
             if (done) { active = false; restoring = true; restoreFails = 0; }
             else if (cfg.manageArmor && !halted && port.canAct()) manage(bottles);
             if (cfg.hud && active) hud(bottles);
@@ -145,8 +145,9 @@ public class Session {
             }
             if (pick < 0) return;
             int free = -1;
-            for (int n = 9; n <= 35; n++) if (port.get(n) == null) { free = n; break; }
+            for (int n = 9; n <= 35; n++) if (port.get(n) == null && !reserved(n)) { free = n; break; }
             if (free < 0) {
+                if (!pending.isEmpty()) return; // a slot may free up once moves are checked
                 if (!warnedFull) note("Smart Mending: inventory full, keeping armor on");
                 warnedFull = true; return;
             }
@@ -156,6 +157,10 @@ public class Session {
         }
     }
 
+    private boolean reserved(int slot) {
+        return pending.stream().anyMatch(p -> p.from() == slot || p.to() == slot);
+    }
+
     private void restore(int i) {
         Stored s = removed.get(i);
         if (s == null || busy(i)) return;
@@ -163,15 +168,17 @@ public class Session {
             removed.remove(i); note("Smart Mending: " + NAMES[i] + " slot already filled, leaving it"); return;
         }
         int from = -1;
-        if (matches(port.get(s.slot()), s.item())) from = s.slot();
-        else for (int n = 9; n <= 44; n++) if (matches(port.get(n), s.item())) { from = n; break; }
+        if (same(port.get(s.slot()), s.item())) from = s.slot();
+        else for (int n = 9; n <= 44; n++) {
+            Item found = port.get(n);
+            if (!same(found, s.item())) continue;
+            if (from < 0 || found.damage() == s.item().damage()) from = n; // prefer an exact match
+        }
         if (from < 0) { removed.remove(i); note("Smart Mending: cannot find " + NAMES[i] + ", check inventory"); return; }
         send(from, 5 + i, s.item(), i, true);
     }
 
-    private static boolean matches(Item a, Item b) {
-        return a != null && a.key().equals(b.key()) && a.damage() == b.damage();
-    }
+    private static boolean same(Item a, Item b) { return a != null && a.key().equals(b.key()); }
 
     private void send(int from, int to, Item item, int armor, boolean back) {
         port.move(from, to);
@@ -185,7 +192,7 @@ public class Session {
             if (clock < p.due()) continue;
             pending.remove(p);
             Item dest = port.get(p.to());
-            boolean ok = dest != null && dest.key().equals(p.item().key()) && port.get(p.from()) == null;
+            boolean ok = same(dest, p.item()); // the old slot may already hold something picked up
             if (ok) { if (p.restoring()) removed.remove(p.armor()); continue; }
             halted = true; active = false; restoring = true;
             if (!p.restoring()) { if (port.get(p.from()) != null) removed.remove(p.armor()); }
