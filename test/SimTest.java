@@ -4,6 +4,7 @@ import java.util.*;
 public class SimTest {
     static class Sim implements Port {
         final Map<Integer, Item> inv = new HashMap<>(); int bottles; boolean holding = true, reject, open;
+        final List<String> said = new ArrayList<>();
         final Random r;
         Sim(int bottles, long seed, int... dmg) {
             this.bottles = bottles; r = new Random(seed);
@@ -17,7 +18,8 @@ public class SimTest {
             check(inv.containsKey(f) && !inv.containsKey(t), "overwrite");
             if (!reject) inv.put(t, inv.remove(f));
         }
-        public void say(String m, boolean status) {}
+        public void say(String m, boolean status) { if (!status) said.add(m); }
+        boolean heard(String part) { return said.stream().anyMatch(x -> x.contains(part)); }
         /** Vanilla: random damaged worn Mending item per orb, leftover carries on. */
         void throwBottle() {
             bottles--; int xp = 3 + r.nextInt(5) + r.nextInt(5);
@@ -87,6 +89,23 @@ public class SimTest {
             throwAll(m, s, 10); m.damage(8, 400); throwAll(m, s, 10);
             m.open = true; run(s, 50); m.open = false; run(s, 200); finish(m, s);
         }
+        // no false "rejected" or "cannot find" errors while pieces are swapped in quick succession
+        for (int free : new int[]{1, 2, 3, 27}) for (int seed = 0; seed < 200; seed++) {
+            m = new Sim(32, seed, 180,260,250,210); for (int i = 9 + free; i <= 35; i++) m.inv.put(i, new Item("junk", 0, 0, false, false));
+            Settings c = new Settings(); c.maxRemoved = 3; s = new Session(m, c); run(s, 1);
+            for (int i = 0; i < 32; i++) { m.throwBottle(); run(s, 1 + seed % 12); }
+            finish(m, s); check(!m.heard("rejected") && !m.heard("cannot find"), "false error, free " + free + " " + m.said);
+        }
+        // durability updates just after a piece is taken off
+        m = new Sim(16, 4, 40,400,40,40); s = new Session(m, new Settings()); run(s, 1);
+        for (int i = 9; i <= 35; i++) if (m.get(i) != null) m.damage(i, m.get(i).damage() + 1);
+        finish(m, s); check(!m.heard("cannot find"), "lost a piece after durability update");
+        // stop throwing while still holding: armor returns and stays on
+        m = new Sim(64, 5, 300,500,200,100); s = new Session(m, new Settings()); run(s, 1); throwAll(m, s, 5); run(s, 80);
+        for (int t = 0; t < 400; t++) { s.tick(); for (int i = 5; i <= 8; i++) check(m.get(i) != null, "came off again"); }
+        // switching away restores quickly
+        m = new Sim(64, 6, 300,500,200,100); s = new Session(m, new Settings()); run(s, 1); throwAll(m, s, 5);
+        m.holding = false; run(s, 8); for (int i = 5; i <= 8; i++) check(m.get(i) != null, "slow restore");
         // does priority actually help the most damaged piece?
         double on = 0, off = 0;
         for (int seed = 0; seed < 500; seed++) for (boolean manage : new boolean[]{true, false}) {
