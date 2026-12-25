@@ -37,7 +37,7 @@ public class SimTest {
     static void check(boolean b, String m) { checks++; if (!b) throw new AssertionError(m); }
     static void run(Session s, int n) { for (int i = 0; i < n; i++) s.tick(); }
     static void throwAll(Sim m, Session s, int n) {
-        for (int i = 0; i < n && m.bottles > 0 && m.holding; i++) { m.throwBottle(); run(s, 15); }
+        for (int i = 0; i < n && m.bottles > 0 && m.holding; i++) { m.throwBottle(); run(s, 4); }
     }
     static void finish(Sim m, Session s) {
         m.holding = false; run(s, 300);
@@ -48,8 +48,32 @@ public class SimTest {
         int[][] layouts = {{100,200,150,120},{0,300,0,0},{0,210,120,360},{20,60,35,10},{100,500,100,100}};
         for (int[] d : layouts) for (int b : new int[]{7,16,64,128}) for (int seed = 0; seed < 50; seed++) {
             Sim m = new Sim(b, seed, d); Session s = new Session(m, new Settings());
-            run(s, 5); check(m.pieces() == 4 && m.get(5) != null, "removed before throwing");
+            run(s, 2);
             throwAll(m, s, b); finish(m, s);
+        }
+        Sim h = new Sim(16, 3, 40,400,40,40); Session hs = new Session(h, new Settings()); run(hs, 1);
+        check(h.get(6) != null && (h.get(5) == null ? 1 : 0) + (h.get(7) == null ? 1 : 0) + (h.get(8) == null ? 1 : 0) == 2, "not removed on select");
+        run(hs, 200); check(h.pieces() == 4 && h.get(5) != null && h.get(7) != null && h.get(8) != null, "idle restore");
+        for (int max : new int[]{2, 3}) for (boolean manage : new boolean[]{true, false}) {
+            double spread = 0;
+            for (int seed = 0; seed < 500; seed++) {
+                Sim e = new Sim(32, seed, 100,450,250,100); Settings c = new Settings(); c.manageArmor = manage; c.maxRemoved = max;
+                Session es = new Session(e, c); run(es, 1); throwAll(e, es, 32); finish(e, es);
+                int lo = 999, hi = 0; for (int i = 5; i <= 8; i++) { lo = Math.min(lo, e.get(i).damage()); hi = Math.max(hi, e.get(i).damage()); }
+                spread += hi - lo;
+            }
+            System.out.printf("max off %d, swapping %b: gap between best and worst piece %.0f%n", max, manage, spread / 500);
+        }
+        // netherite maximums: helmet, chest, legs, boots
+        int[] mx = {407,592,555,481};
+        int[][] cases = {{200,200,200,200}, {100,500,100,100}};
+        for (int[] d : cases) {
+            Sim n = new Sim(12, 7, d); for (int i = 0; i < 4; i++) n.inv.put(5 + i, new Item("a" + i, d[i], mx[i], true, false));
+            Settings c = new Settings(); c.maxRemoved = 3; Session ns = new Session(n, c); run(ns, 1);
+            int first = d[1] == 500 ? 6 : 5;
+            for (int i = 5; i <= 8; i++) check((n.get(i) != null) == (i == first), "wrong first piece " + i);
+            throwAll(n, ns, 12); finish(n, ns);
+            System.out.print("points left H/C/L/B:"); for (int i = 0; i < 4; i++) System.out.print(" " + (mx[i] - n.get(5 + i).damage())); System.out.println();
         }
         // full inventory
         Sim m = new Sim(16, 1, 100,500,100,100); for (int i = 9; i <= 35; i++) m.inv.put(i, new Item("junk", 0, 0, false, false));
